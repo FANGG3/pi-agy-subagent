@@ -1,79 +1,80 @@
+/**
+ * Pi ↔ Antigravity Desktop 的 RPC 传输层（纯 RPC，直连 Desktop language_server）。
+ *
+ * 凭据发现：
+ *   1. 环境变量 ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN（若存在）；
+ *   2. 定位本机 Desktop 的 language_server 进程：命令行参数找 pid，
+ *      `ps eww` / `/proc/<pid>/environ` 取 ANTIGRAVITY_SERVER_CSRF_TOKEN，
+ *      `lsof` 找监听端口并探活；
+ *   3. 进程发现失败时，回退读 Desktop 写入的 ~/.gemini/antigravity/daemon/hub_<port>.json。
+ *
+ * 不需要 Desktop 插件、常驻 daemon 或本地网关端口。
+ */
+import { execFileSync } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { LANGUAGE_SERVER_METHODS } from "./rpc-methods.ts";
 
 export interface BridgeDirsConfig {
 	geminiDir: string;
 	desktopDirName: string;
 }
 
-/** new = 新建桌面端对话；send = 发到任意已有对话；manage = 改对话属性（标题/归档/置顶等） */
-export type RequestKind = "new" | "send" | "manage";
+// ---------------------------------------------------------------------------
+// RPC 服务与方法校验
+// ---------------------------------------------------------------------------
 
-export type RequestStatus = "pending" | "relaying" | "dispatched" | "done" | "error";
+export type RpcServiceKey = "conversation" | "language_server";
 
-export interface DesktopBridgeRequest {
-	requestId: string;
-	kind: RequestKind;
-	status: RequestStatus;
-	prompt?: string;
-	conversationId?: string;
-	projectId?: string;
-	title?: string;
-	model?: string;
-	annotations?: Record<string, unknown>;
-	cwd: string;
-	createdAt: string;
-	createdAtMs: number;
-	// send：中继投递
-	relayConversationId?: string;
-	relayStartedAtMs?: number;
-	relayAttempts?: number;
-	baselineStep?: number;
-	marker?: string;
-	// 已送达，等待回复
-	dispatchedAt?: string;
-	dispatchedAtMs?: number;
-	matchedStep?: number;
-	candidateReplyStep?: number;
-	candidateSinceMs?: number;
-	// 结果
-	response?: string;
-	error?: string;
-	cancelled?: boolean;
-	completedAt?: string;
+export const RPC_SERVICES: Record<RpcServiceKey, string> = {
+	conversation: "product.v1.ConversationService",
+	language_server: "exa.language_server_pb.LanguageServerService",
+};
+
+export const CONVERSATION_RPC_METHODS = [
+	"CreateConversation",
+	"ListConversations",
+	"GetConversation",
+	"UpdateConversation",
+	"DeleteConversation",
+] as const;
+
+export const LANGUAGE_SERVER_RPC_METHODS = LANGUAGE_SERVER_METHODS;
+
+export type ConversationRpcMethod = (typeof CONVERSATION_RPC_METHODS)[number];
+export type LanguageServerRpcMethod = string;
+
+const METHOD_NAME_RE = /^[A-Za-z][A-Za-z0-9_]{0,127}$/;
+
+/** 方法名只做格式校验；是否真实存在/实现由 Desktop 自己判定（404/501） */
+export function isAllowedRpcMethod(service: string, method: string): boolean {
+	if (service !== "conversation" && service !== "language_server") return false;
+	return METHOD_NAME_RE.test(method);
 }
 
-export interface DaemonStatus {
-	pid: number;
-	startedAt: string;
-	aliveAt: string;
-	aliveAtMs: number;
-	lsOk: boolean;
-	lastError?: string;
+/** 当前 Desktop language_server 的连接凭据（进程发现或环境变量） */
+export interface DesktopCredentials {
+	address: string;
+	token: string;
+	port: number;
+	pid?: number;
+	source: string;
 }
 
-export interface DesktopSessionSummary {
-	conversationId: string;
-	title: string;
-	projectId?: string;
-	projectName?: string;
-	workspacePath?: string;
-	stepCount: number;
-	runStatus: "running" | "idle" | "unknown";
-	parentConversationId?: string;
-	isSubagent: boolean;
-	archived: boolean;
-	lastViewedAt?: string;
-	lastViewedMs: number;
-	lastModifiedAt?: string;
-	lastModifiedMs: number;
+export class DesktopRpcError extends Error {
+	readonly service: RpcServiceKey;
+	readonly method: string;
+	readonly status?: number;
+	constructor(service: RpcServiceKey, method: string, message: string, status?: number) {
+		super(message);
+		this.name = "DesktopRpcError";
+		this.service = service;
+		this.method = method;
+		this.status = status;
+	}
 }
-
-const DAEMON_TTL_MS = 8_000;
-const POLL_TAIL_BYTES = 4 * 1024 * 1024;
-export const RELAY_TITLE_PREFIX = "[Pi relay]";
 
 // ---------------------------------------------------------------------------
 // 路径
@@ -97,44 +98,17 @@ export function getDesktopBrainDir(dirsOverride?: Partial<BridgeDirsConfig>): st
 	return path.join(desktopAppDir(dirsOverride), "brain");
 }
 
-export function getDesktopAnnotationsDir(dirsOverride?: Partial<BridgeDirsConfig>): string {
-	return path.join(desktopAppDir(dirsOverride), "annotations");
+/** Desktop language_server 写入 hub_<port>.json 的目录（仅作进程发现失败时的兑底） */
+export function getDesktopHubDir(dirsOverride?: Partial<BridgeDirsConfig>): string {
+	return path.join(desktopAppDir(dirsOverride), "daemon");
 }
 
 export function getBridgeDir(dirsOverride?: Partial<BridgeDirsConfig>): string {
 	return path.join(resolveBridgeDirs(dirsOverride).geminiDir, "pi-bridge");
 }
 
-export function getDaemonStatusPath(dirsOverride?: Partial<BridgeDirsConfig>): string {
-	return path.join(getBridgeDir(dirsOverride), "daemon.json");
-}
-
-export function getDaemonPidPath(dirsOverride?: Partial<BridgeDirsConfig>): string {
-	return path.join(getBridgeDir(dirsOverride), "daemon.pid");
-}
-
-export function getInboxDir(dirsOverride?: Partial<BridgeDirsConfig>): string {
-	return path.join(getBridgeDir(dirsOverride), "inbox");
-}
-
-export function getPayloadDir(dirsOverride?: Partial<BridgeDirsConfig>): string {
-	return path.join(getBridgeDir(dirsOverride), "payloads");
-}
-
-export function getRequestPath(requestId: string, dirsOverride?: Partial<BridgeDirsConfig>): string {
-	return path.join(getInboxDir(dirsOverride), `${requestId}.json`);
-}
-
-/** 会话 transcript 路径：优先未截断的 transcript_full.jsonl */
-export function getTranscriptPath(
-	conversationId: string,
-	dirsOverride?: Partial<BridgeDirsConfig>,
-): string | undefined {
-	const logDir = path.join(getDesktopBrainDir(dirsOverride), conversationId, ".system_generated", "logs");
-	const full = path.join(logDir, "transcript_full.jsonl");
-	if (fs.existsSync(full)) return full;
-	const compact = path.join(logDir, "transcript.jsonl");
-	return fs.existsSync(compact) ? compact : undefined;
+export function getRequestsDir(dirsOverride?: Partial<BridgeDirsConfig>): string {
+	return path.join(getBridgeDir(dirsOverride), "requests");
 }
 
 export function writeJsonAtomic(filePath: string, data: unknown): void {
@@ -145,7 +119,7 @@ export function writeJsonAtomic(filePath: string, data: unknown): void {
 }
 
 // ---------------------------------------------------------------------------
-// 后台进程状态
+// 后台进程存活检测
 // ---------------------------------------------------------------------------
 
 export function isPidAlive(pid: number): boolean {
@@ -157,240 +131,562 @@ export function isPidAlive(pid: number): boolean {
 	}
 }
 
-export function writeDaemonStatus(status: DaemonStatus, dirsOverride?: Partial<BridgeDirsConfig>): void {
-	writeJsonAtomic(getDaemonStatusPath(dirsOverride), status);
+// ---------------------------------------------------------------------------
+// Desktop 凭据发现（进程发现，不读 hub_*.json）
+// ---------------------------------------------------------------------------
+
+export interface LanguageServerProcess {
+	pid: number;
+	args: string;
 }
 
-export function readDaemonStatus(
-	dirsOverride?: Partial<BridgeDirsConfig>,
-): { online: boolean; status?: DaemonStatus; reason?: string } {
+/** 从 `ps -axo pid=,args=` 输出里找 Desktop 的 language_server 进程 */
+export function parseLanguageServerProcesses(psOutput: string, appDataDir = "antigravity"): LanguageServerProcess[] {
+	const out: LanguageServerProcess[] = [];
+	for (const line of psOutput.split(/\r?\n/)) {
+		const m = line.match(/^\s*(\d+)\s+(.*)$/);
+		if (!m) continue;
+		const pid = Number(m[1]);
+		const args = m[2];
+		if (!Number.isFinite(pid) || !/language_server\b/.test(args)) continue;
+		const tokens = args.split(/\s+/);
+		const idx = tokens.indexOf("--app_data_dir");
+		if (idx < 0 || tokens[idx + 1] !== appDataDir) continue;
+		if (!tokens.includes("--standalone")) continue;
+		out.push({ pid, args });
+	}
+	return out;
+}
+
+/** 从 `ps eww` 或 `/proc/<pid>/environ` 输出里提取 CSRF 令牌 */
+export function parseCsrfTokenFromEnvOutput(envOutput: string): string | undefined {
+	const m = envOutput.match(/(?:^|[\s\0])ANTIGRAVITY_SERVER_CSRF_TOKEN=([A-Za-z0-9_-]+)/);
+	return m?.[1];
+}
+
+/** 从 `lsof -nP -a -p <pid> -iTCP -sTCP:LISTEN` 输出里解析回环监听端口 */
+export function parseListenPorts(lsofOutput: string): number[] {
+	const ports = new Set<number>();
+	for (const m of lsofOutput.matchAll(/127\.0\.0\.1:(\d+)\s+\(LISTEN\)/g)) {
+		const p = Number(m[1]);
+		if (Number.isFinite(p) && p > 0) ports.add(p);
+	}
+	return [...ports];
+}
+
+function readPsOutput(): string {
 	try {
-		const p = getDaemonStatusPath(dirsOverride);
-		if (!fs.existsSync(p)) return { online: false, reason: "后台桥接进程从未启动过" };
-		const status = JSON.parse(fs.readFileSync(p, "utf8")) as DaemonStatus;
-		if (!isPidAlive(status.pid)) return { online: false, status, reason: "后台桥接进程已退出" };
-		if (Date.now() - status.aliveAtMs > DAEMON_TTL_MS) {
-			return { online: false, status, reason: "后台桥接进程无响应（可能刚从睡眠中恢复，稍等几秒）" };
-		}
-		if (!status.lsOk) {
-			return {
-				online: false,
-				status,
-				reason: `后台桥接进程连不上桌面端（${status.lastError ?? "未知错误"}），桌面端可能已重启`,
-			};
-		}
-		return { online: true, status };
+		return execFileSync("ps", ["-axo", "pid=,args="], { encoding: "utf8", timeout: 3000, stdio: ["ignore", "pipe", "ignore"] });
 	} catch {
-		return { online: false, reason: "无法读取后台桥接进程状态" };
+		return "";
 	}
 }
 
-// ---------------------------------------------------------------------------
-// 请求队列
-// ---------------------------------------------------------------------------
-
-export function enqueueDesktopRequest(
-	options: Omit<DesktopBridgeRequest, "requestId" | "status" | "createdAt" | "createdAtMs"> & {
-		dirs?: Partial<BridgeDirsConfig>;
-	},
-): DesktopBridgeRequest {
-	const { dirs, ...fields } = options;
-	const now = Date.now();
-	const req: DesktopBridgeRequest = {
-		...fields,
-		requestId: crypto.randomUUID(),
-		status: "pending",
-		createdAt: new Date(now).toISOString(),
-		createdAtMs: now,
-	};
-	writeJsonAtomic(getRequestPath(req.requestId, dirs), req);
-	return req;
+function readProcessEnv(pid: number): string {
+	if (process.platform === "linux") {
+		try {
+			return fs.readFileSync(`/proc/${pid}/environ`, "utf8");
+		} catch {
+			// 退化到 ps
+		}
+	}
+	try {
+		return execFileSync("ps", ["eww", "-p", String(pid)], {
+			encoding: "utf8",
+			timeout: 3000,
+			stdio: ["ignore", "pipe", "ignore"],
+		});
+	} catch {
+		return "";
+	}
 }
 
-export function readDesktopRequest(
-	requestId: string,
-	dirsOverride?: Partial<BridgeDirsConfig>,
-): DesktopBridgeRequest | undefined {
+function readListenPorts(pid: number): number[] {
 	try {
-		const p = getRequestPath(requestId, dirsOverride);
-		if (!fs.existsSync(p)) return undefined;
-		return JSON.parse(fs.readFileSync(p, "utf8")) as DesktopBridgeRequest;
+		const out = execFileSync("lsof", ["-nP", "-a", "-p", String(pid), "-iTCP", "-sTCP:LISTEN"], {
+			encoding: "utf8",
+			timeout: 3000,
+			stdio: ["ignore", "pipe", "ignore"],
+		});
+		return parseListenPorts(out);
+	} catch {
+		return [];
+	}
+}
+
+/** 探活：带 CSRF 令牌调一次 ListConversations，200 即为 Desktop RPC 端口 */
+async function probeRpcPort(port: number, token: string, timeoutMs = 800): Promise<boolean> {
+	try {
+		const res = await fetch(`http://127.0.0.1:${port}/product.v1.ConversationService/ListConversations`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"Connect-Protocol-Version": "1",
+				"x-antigravity-csrf-token": token,
+			},
+			body: JSON.stringify({ pageSize: 1 }),
+			signal: AbortSignal.timeout(timeoutMs),
+		});
+		await res.text().catch(() => "");
+		return res.status === 200;
+	} catch {
+		return false;
+	}
+}
+
+/** 解析 `hub_<port>.json` 文本为凭据（不检查 pid 存活） */
+export function parseHubFile(raw: string, filePath = ""): DesktopCredentials | undefined {
+	try {
+		const hub = JSON.parse(raw) as { pid?: number; httpPort?: number; csrfToken?: string };
+		if (!hub || typeof hub.httpPort !== "number" || hub.httpPort <= 0) return undefined;
+		if (typeof hub.csrfToken !== "string" || !hub.csrfToken) return undefined;
+		return {
+			address: `127.0.0.1:${hub.httpPort}`,
+			token: hub.csrfToken,
+			port: hub.httpPort,
+			pid: typeof hub.pid === "number" ? hub.pid : undefined,
+			source: filePath ? `hub:${path.basename(filePath)}` : "hub",
+		};
 	} catch {
 		return undefined;
 	}
 }
 
-export function updateDesktopRequest(
-	requestId: string,
-	patch: Partial<DesktopBridgeRequest>,
-	dirsOverride?: Partial<BridgeDirsConfig>,
-): DesktopBridgeRequest | undefined {
-	const cur = readDesktopRequest(requestId, dirsOverride);
-	if (!cur) return undefined;
-	// 已结束（含被取消）的请求不再被后台进程改写
-	if ((cur.status === "done" || cur.status === "error") && patch.status !== undefined && !patch.cancelled) {
-		return cur;
-	}
-	const next: DesktopBridgeRequest = { ...cur, ...patch };
-	writeJsonAtomic(getRequestPath(requestId, dirsOverride), next);
-	return next;
-}
-
-export function listDesktopBridgeRequests(
-	limit = 30,
-	dirsOverride?: Partial<BridgeDirsConfig>,
-): DesktopBridgeRequest[] {
-	const inbox = getInboxDir(dirsOverride);
-	if (!fs.existsSync(inbox)) return [];
-	const items: DesktopBridgeRequest[] = [];
-	for (const f of fs.readdirSync(inbox)) {
-		if (!f.endsWith(".json")) continue;
-		try {
-			const parsed = JSON.parse(fs.readFileSync(path.join(inbox, f), "utf8")) as DesktopBridgeRequest;
-			if (parsed?.requestId) items.push(parsed);
-		} catch {
-			// ignore
-		}
-	}
-	items.sort((a, b) => (b.createdAtMs ?? 0) - (a.createdAtMs ?? 0));
-	return items.slice(0, limit);
-}
-
-export function clearDesktopBridgeInbox(dirsOverride?: Partial<BridgeDirsConfig>): number {
-	const inbox = getInboxDir(dirsOverride);
-	if (!fs.existsSync(inbox)) return 0;
-	let count = 0;
-	for (const f of fs.readdirSync(inbox)) {
-		if (!f.endsWith(".json")) continue;
-		try {
-			fs.rmSync(path.join(inbox, f), { force: true });
-			count++;
-		} catch {
-			// ignore
-		}
-	}
-	return count;
-}
-
-export function cancelDesktopRequest(
-	requestId: string,
-	dirsOverride?: Partial<BridgeDirsConfig>,
-): { request?: DesktopBridgeRequest; note: string } {
-	const cur = readDesktopRequest(requestId, dirsOverride);
-	if (!cur) return { note: "请求不存在" };
-	if (cur.status === "done" || cur.status === "error") {
-		return { request: cur, note: `请求已结束（${cur.status}），无需取消` };
-	}
-	const delivered = cur.status === "dispatched";
-	const updated = updateDesktopRequest(
-		requestId,
-		{ status: "error", cancelled: true, error: "Cancelled by Pi", completedAt: new Date().toISOString() },
-		dirsOverride,
-	);
-	return {
-		request: updated,
-		note: delivered
-			? "已停止等待；消息已送达桌面端对话，那一轮仍会继续执行"
-			: "已取消，桌面端不会收到这条消息",
-	};
-}
-
-// ---------------------------------------------------------------------------
-// 会话列表（只读：annotations/*.pbtxt + conversation_summaries.db）
-// ---------------------------------------------------------------------------
-
-interface SummaryRow {
-	conversation_id: string;
-	title?: string;
-	step_count?: number;
-	last_modified_time?: string;
-	project_id?: string;
-	workspace_uris?: string;
-	parent_conversation_id?: string;
-	status?: string;
-	app_data_dir?: string;
-}
-
-async function readDesktopSummaryRows(dirsOverride?: Partial<BridgeDirsConfig>): Promise<Map<string, SummaryRow>> {
-	const map = new Map<string, SummaryRow>();
-	const dirs = resolveBridgeDirs(dirsOverride);
-	const dbPath = path.join(desktopAppDir(dirsOverride), "conversation_summaries.db");
-	if (!fs.existsSync(dbPath)) return map;
-
-	let db: import("node:sqlite").DatabaseSync | undefined;
+/** 读 `~/.gemini/antigravity/daemon/hub_<port>.json`（跳过 pid 已退出的旧文件，取最新有效项） */
+export function discoverDesktopHub(dirsOverride?: Partial<BridgeDirsConfig>): DesktopCredentials | undefined {
+	const dir = getDesktopHubDir(dirsOverride);
+	if (!fs.existsSync(dir)) return undefined;
+	let names: string[];
 	try {
-		const sqlite = await import("node:sqlite");
-		db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
-		try {
-			db.exec("PRAGMA busy_timeout = 300");
-		} catch {
-			// ignore
-		}
-		const rows = db
-			.prepare(
-				"SELECT conversation_id, title, step_count, last_modified_time, project_id, workspace_uris, parent_conversation_id, status, app_data_dir FROM conversation_summaries",
-			)
-			.all() as unknown as SummaryRow[];
-		for (const row of rows) {
-			if (!row.conversation_id) continue;
-			if (row.app_data_dir && row.app_data_dir !== dirs.desktopDirName) continue;
-			map.set(row.conversation_id, row);
-		}
+		names = fs.readdirSync(dir).filter((f) => /^hub_\d+\.json$/.test(f));
 	} catch {
-		// 只读失败静默降级
-	} finally {
+		return undefined;
+	}
+	const candidates: Array<{ file: string; mtimeMs: number; creds: DesktopCredentials }> = [];
+	for (const name of names) {
+		const file = path.join(dir, name);
 		try {
-			db?.close();
+			const creds = parseHubFile(fs.readFileSync(file, "utf8"), file);
+			if (!creds) continue;
+			if (creds.pid !== undefined && !isPidAlive(creds.pid)) continue;
+			candidates.push({ file, mtimeMs: fs.statSync(file).mtimeMs, creds });
 		} catch {
-			// ignore
+			// 忽略写到一半或损坏的文件
 		}
 	}
-	return map;
+	if (candidates.length === 0) return undefined;
+	candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+	return candidates[0].creds;
 }
 
-function parseWorkspacePath(workspaceUris?: string): string | undefined {
-	if (!workspaceUris) return undefined;
-	try {
-		const uris = JSON.parse(workspaceUris) as unknown;
-		if (Array.isArray(uris) && typeof uris[0] === "string" && uris[0]) {
-			return uris[0].startsWith("file://") ? decodeURIComponent(new URL(uris[0]).pathname) : uris[0];
+let discoveryCache: { at: number; creds: DesktopCredentials } | undefined;
+const DISCOVERY_CACHE_MS = 3000;
+
+/** 清空进程发现缓存（测试用） */
+export function resetDesktopDiscoveryCache(): void {
+	discoveryCache = undefined;
+}
+
+/**
+ * 不读文件发现 Desktop 凭据：环境变量优先，否则定位 language_server 进程，
+ * 从进程环境取 CSRF 令牌、从监听端口逐个探活；进程发现失败时回退读 hub 文件。
+ * 结果短时缓存（3s）。
+ */
+export async function discoverDesktopCredentials(options?: {
+	appDataDir?: string;
+	dirs?: Partial<BridgeDirsConfig>;
+}): Promise<DesktopCredentials | undefined> {
+	const envAddress = process.env.ANTIGRAVITY_LS_ADDRESS?.trim();
+	const envToken = process.env.ANTIGRAVITY_CSRF_TOKEN?.trim();
+	if (envAddress && envToken) {
+		const port = Number(envAddress.split(":").pop());
+		return { address: envAddress, token: envToken, port: Number.isFinite(port) ? port : 0, source: "env" };
+	}
+
+	if (discoveryCache && Date.now() - discoveryCache.at < DISCOVERY_CACHE_MS) {
+		return discoveryCache.creds;
+	}
+
+	const appDataDir = options?.appDataDir ?? options?.dirs?.desktopDirName ?? "antigravity";
+	const procs = parseLanguageServerProcesses(readPsOutput(), appDataDir);
+	for (const proc of procs) {
+		const token = parseCsrfTokenFromEnvOutput(readProcessEnv(proc.pid));
+		if (!token) continue;
+		const ports = readListenPorts(proc.pid);
+		for (const port of ports) {
+			if (!(await probeRpcPort(port, token))) continue;
+			const creds: DesktopCredentials = {
+				address: `127.0.0.1:${port}`,
+				token,
+				port,
+				pid: proc.pid,
+				source: `ps:${proc.pid}`,
+			};
+			discoveryCache = { at: Date.now(), creds };
+			return creds;
 		}
-	} catch {
-		// ignore
+	}
+
+	// 进程发现失败（如权限受限/无 ps）时回退读 Desktop 自己写的 hub 文件
+	const hub = discoverDesktopHub(options?.dirs ?? { desktopDirName: appDataDir });
+	if (hub) {
+		discoveryCache = { at: Date.now(), creds: hub };
+		return hub;
 	}
 	return undefined;
 }
 
-function readAnnotation(
-	annDir: string,
-	conversationId: string,
-): { title: string; lastViewedMs: number; archived: boolean } {
+/** 解析当前 Desktop 的地址与 CSRF 令牌（进程发现优先，hub 文件兑底） */
+export async function resolveDesktopCredentials(options?: {
+	dirs?: Partial<BridgeDirsConfig>;
+}): Promise<DesktopCredentials | undefined> {
+	return discoverDesktopCredentials({ appDataDir: options?.dirs?.desktopDirName, dirs: options?.dirs });
+}
+
+// ---------------------------------------------------------------------------
+// 直连 Desktop RPC
+// ---------------------------------------------------------------------------
+
+/** 直接调用 Desktop RPC（默认超时 60s；长任务可传更大 timeoutMs） */
+export async function callRpc<T = Record<string, unknown>>(
+	service: RpcServiceKey,
+	method: string,
+	body: Record<string, unknown> = {},
+	options?: { dirs?: Partial<BridgeDirsConfig>; timeoutMs?: number },
+): Promise<T> {
+	if (!isAllowedRpcMethod(service, method)) {
+		throw new DesktopRpcError(service, method, `无效的 RPC 方法名：${service}/${method}`);
+	}
+	const creds = await resolveDesktopCredentials(options);
+	if (!creds) {
+		throw new DesktopRpcError(
+			service,
+			method,
+			"未发现正在运行的 Antigravity Desktop（无法定位 language_server 进程/端口/凭据）。请先启动 Antigravity Desktop。",
+		);
+	}
+	const fullService = RPC_SERVICES[service];
+	let res: Response;
 	try {
-		const raw = fs.readFileSync(path.join(annDir, `${conversationId}.pbtxt`), "utf8");
-		let title = "";
-		const titleMatch = raw.match(/(?:^|\s)title\s*:\s*"((?:[^"\\]|\\.)*)"/);
-		if (titleMatch?.[1]) {
-			try {
-				title = JSON.parse(`"${titleMatch[1]}"`) as string;
-			} catch {
-				title = titleMatch[1];
+		res = await fetch(`http://${creds.address}/${fullService}/${method}`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"Connect-Protocol-Version": "1",
+				"x-antigravity-csrf-token": creds.token,
+			},
+			body: JSON.stringify(body),
+			signal: AbortSignal.timeout(options?.timeoutMs ?? 60_000),
+		});
+	} catch (err) {
+		discoveryCache = undefined;
+		throw new DesktopRpcError(
+			service,
+			method,
+			`无法连接 Antigravity Desktop（${creds.address}）：${err instanceof Error ? err.message : String(err)}`,
+		);
+	}
+	const text = await res.text();
+	if (!res.ok) {
+		// 401/403 可能是 Desktop 刚重启令牌已变，下次调用重新发现
+		if (res.status === 401 || res.status === 403) discoveryCache = undefined;
+		let detail = text.slice(0, 500);
+		try {
+			const parsed = JSON.parse(text) as { message?: string; error?: string };
+			detail = parsed.message || parsed.error || detail;
+		} catch {
+			// 保留原始文本
+		}
+		throw new DesktopRpcError(service, method, `${service}/${method} 失败（HTTP ${res.status}）：${detail}`, res.status);
+	}
+	return (text ? JSON.parse(text) : {}) as T;
+}
+
+export function callConversationRpc<T = Record<string, unknown>>(
+	method: ConversationRpcMethod | string,
+	body: Record<string, unknown> = {},
+	options?: { dirs?: Partial<BridgeDirsConfig>; timeoutMs?: number },
+): Promise<T> {
+	return callRpc<T>("conversation", method, body, options);
+}
+
+export function callLanguageServerRpc<T = Record<string, unknown>>(
+	method: LanguageServerRpcMethod | string,
+	body: Record<string, unknown> = {},
+	options?: { dirs?: Partial<BridgeDirsConfig>; timeoutMs?: number },
+): Promise<T> {
+	return callRpc<T>("language_server", method, body, options);
+}
+
+// ---------------------------------------------------------------------------
+// Remote Control（rc~<instanceId>~<rawId>）
+// ---------------------------------------------------------------------------
+
+export interface RemoteControlLocation {
+	instanceId: string;
+	displayName?: string;
+	status?: string;
+	connectionType?: string;
+	lsVersion?: string;
+}
+
+/** 拼装 Remote Control 会话 ID：rc~<instanceId>~<rawId> */
+export function qualifyRemoteConversationId(rawId: string, instanceId: string): string {
+	return `rc~${instanceId}~${rawId}`;
+}
+
+/** 解析 Remote Control 会话 ID：rc~<instanceId>~<rawId> */
+export function parseRemoteConversationId(id: string): { instanceId: string; rawId: string } | undefined {
+	if (!id.startsWith("rc~")) return undefined;
+	const rest = id.slice(3);
+	const sep = rest.indexOf("~");
+	if (sep <= 0) return undefined;
+	const instanceId = rest.slice(0, sep);
+	const rawId = rest.slice(sep + 1);
+	if (!rawId || rawId.startsWith("rc~")) return undefined;
+	return { instanceId, rawId };
+}
+
+function encodeConnectFrame(obj: unknown): Buffer {
+	const json = Buffer.from(JSON.stringify(obj), "utf8");
+	const header = Buffer.alloc(5);
+	header[0] = 0;
+	header.writeUInt32BE(json.length, 1);
+	return Buffer.concat([header, json]);
+}
+
+/** Connect server-stream RPC：读取前 maxFrames 个响应帧后主动断开 */
+export async function callConnectStream<T = Record<string, unknown>>(
+	service: RpcServiceKey,
+	method: string,
+	body: Record<string, unknown> = {},
+	options?: { timeoutMs?: number; maxFrames?: number },
+): Promise<T[]> {
+	const creds = await resolveDesktopCredentials();
+	if (!creds) {
+		throw new DesktopRpcError(
+			service,
+			method,
+			"未发现正在运行的 Antigravity Desktop（无法定位 language_server 进程/端口/凭据）。请先启动 Antigravity Desktop。",
+		);
+	}
+	const maxFrames = options?.maxFrames ?? 1;
+	const ctrl = new AbortController();
+	const timer = setTimeout(() => ctrl.abort(), options?.timeoutMs ?? 3000);
+	const frames: T[] = [];
+	try {
+		const res = await fetch(`http://${creds.address}/${RPC_SERVICES[service]}/${method}`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/connect+json",
+				"Connect-Protocol-Version": "1",
+				"x-antigravity-csrf-token": creds.token,
+			},
+			body: encodeConnectFrame(body),
+			signal: ctrl.signal,
+		});
+		if (!res.ok || !res.body) {
+			const text = await res.text().catch(() => "");
+			throw new DesktopRpcError(
+				service,
+				method,
+				`${service}/${method} 失败（HTTP ${res.status}）：${text.slice(0, 300)}`,
+				res.status,
+			);
+		}
+		const reader = res.body.getReader();
+		let buf = Buffer.alloc(0);
+		while (frames.length < maxFrames) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			buf = Buffer.concat([buf, Buffer.from(value)]);
+			while (buf.length >= 5) {
+				const len = buf.readUInt32BE(1);
+				if (buf.length < 5 + len) break;
+				const payload = buf.subarray(5, 5 + len).toString("utf8");
+				buf = buf.subarray(5 + len);
+				let parsed: Record<string, unknown>;
+				try {
+					parsed = JSON.parse(payload) as Record<string, unknown>;
+				} catch {
+					continue;
+				}
+				const err = (parsed as { error?: { code?: string; message?: string } }).error;
+				if (err) {
+					throw new DesktopRpcError(service, method, `${method} 失败：${err.message ?? err.code ?? "stream error"}`);
+				}
+				frames.push(parsed as T);
+				if (frames.length >= maxFrames) {
+					await reader.cancel().catch(() => {});
+					break;
+				}
 			}
 		}
-		const viewMatch = raw.match(/last_user_view_time\s*:\s*\{\s*seconds\s*:\s*(\d+)/);
-		return {
-			title,
-			lastViewedMs: viewMatch?.[1] ? Number(viewMatch[1]) * 1000 : 0,
-			archived: /(?:^|\s)archived\s*:\s*true/.test(raw),
-		};
-	} catch {
-		return { title: "", lastViewedMs: 0, archived: false };
+		return frames;
+	} catch (err) {
+		if (err instanceof DesktopRpcError) throw err;
+		if (frames.length > 0 || (err as { name?: string })?.name === "AbortError") return frames;
+		discoveryCache = undefined;
+		throw new DesktopRpcError(
+			service,
+			method,
+			`无法连接 Antigravity Desktop（${creds.address}）：${err instanceof Error ? err.message : String(err)}`,
+		);
+	} finally {
+		clearTimeout(timer);
 	}
 }
 
-/**
- * 列出桌面端会话（项目、步数、运行状态、子代理关系、是否归档），按最近活动排序。
- * 中继对话（[Pi relay]）始终隐藏。
- */
+/** 当前 Remote Control 主机列表（rc~<instanceId>~ 前缀的来源） */
+export async function listRemoteControlLocations(options?: { timeoutMs?: number }): Promise<RemoteControlLocation[]> {
+	try {
+		const frames = await callConnectStream<{ locations?: RemoteControlLocation[] }>(
+			"language_server",
+			"SubscribeToRemoteControlLocations",
+			{},
+			{ timeoutMs: options?.timeoutMs ?? 2500, maxFrames: 1 },
+		);
+		const locations = frames[0]?.locations ?? [];
+		return locations.filter((l) => l && typeof l.instanceId === "string" && l.instanceId);
+	} catch {
+		return [];
+	}
+}
+
+/** 把未加前缀的 remote 会话 ID 解析为 rc~<instanceId>~<rawId>；找不到返回 undefined */
+export async function resolveRemoteQualifiedId(
+	rawOrQualifiedId: string,
+	options?: { dirs?: Partial<BridgeDirsConfig> },
+): Promise<string | undefined> {
+	if (rawOrQualifiedId.startsWith("rc~")) return rawOrQualifiedId;
+	const locations = await listRemoteControlLocations();
+	const ordered = [
+		...locations.filter((l) => /CONNECTED/.test(l.status ?? "")),
+		...locations.filter((l) => !/CONNECTED/.test(l.status ?? "")),
+	];
+	for (const loc of ordered) {
+		const qualified = qualifyRemoteConversationId(rawOrQualifiedId, loc.instanceId);
+		try {
+			await callLanguageServerRpc(
+				"GetConversationMetadata",
+				{ conversationId: qualified },
+				{ dirs: options?.dirs, timeoutMs: 8000 },
+			);
+			return qualified;
+		} catch {
+			// 试下一个 remote 主机
+		}
+	}
+	return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// 会话（ConversationService）
+// ---------------------------------------------------------------------------
+
+export interface RawConversation {
+	id: string;
+	metadata?: {
+		createTime?: string;
+		projectId?: string;
+		environmentId?: string;
+		parentConversationId?: string;
+		rootConversationId?: string;
+		tags?: string[];
+		workspaceUris?: string[];
+	};
+	annotations?: {
+		title?: string;
+		archived?: boolean;
+		pinned?: boolean;
+		starred?: boolean;
+		tags?: string[];
+		conversationGroupId?: string;
+		lastUserViewTime?: string;
+	};
+	state?: {
+		summary?: string;
+		runState?: string;
+		updateTime?: string;
+	};
+}
+
+export interface DesktopSessionSummary {
+	conversationId: string;
+	title: string;
+	projectId?: string;
+	projectName?: string;
+	workspacePath?: string;
+	stepCount?: number;
+	runStatus: "running" | "idle" | "unknown";
+	runState?: string;
+	parentConversationId?: string;
+	rootConversationId?: string;
+	isSubagent: boolean;
+	archived: boolean;
+	pinned?: boolean;
+	starred?: boolean;
+	tags: string[];
+	summary?: string;
+	createTime?: string;
+	lastModifiedAt?: string;
+	lastModifiedMs: number;
+	remote?: boolean;
+}
+
+function parseWorkspacePath(workspaceUris?: string[]): string | undefined {
+	const first = workspaceUris?.[0];
+	if (!first) return undefined;
+	return first.startsWith("file://") ? decodeURIComponent(new URL(first).pathname) : first;
+}
+
+export function conversationToSession(c: RawConversation): DesktopSessionSummary {
+	const tags = c.annotations?.tags?.length ? c.annotations.tags : (c.metadata?.tags ?? []);
+	const workspacePath = parseWorkspacePath(c.metadata?.workspaceUris);
+	const projectId = c.metadata?.projectId || undefined;
+	const parent = c.metadata?.parentConversationId || undefined;
+	const runState = c.state?.runState ?? "";
+	const summary = c.state?.summary?.trim() || undefined;
+	const title = c.annotations?.title?.trim() || summary || (parent ? "(子代理)" : "(无标题)");
+	const lastModified = c.state?.updateTime || c.metadata?.createTime || "";
+	const lastModifiedMs = lastModified ? Date.parse(lastModified) || 0 : 0;
+	return {
+		conversationId: c.id,
+		title,
+		projectId,
+		projectName: workspacePath ? path.basename(workspacePath.replace(/\/+$/, "")) : projectId,
+		workspacePath,
+		runStatus: /RUNNING|CANCELLING/.test(runState) ? "running" : /IDLE/.test(runState) ? "idle" : "unknown",
+		runState: runState || undefined,
+		parentConversationId: parent,
+		rootConversationId: c.metadata?.rootConversationId,
+		isSubagent: Boolean(parent),
+		archived: Boolean(c.annotations?.archived),
+		pinned: c.annotations?.pinned,
+		starred: c.annotations?.starred,
+		tags,
+		summary,
+		createTime: c.metadata?.createTime,
+		lastModifiedAt: lastModifiedMs > 0 ? new Date(lastModifiedMs).toISOString() : undefined,
+		lastModifiedMs,
+	};
+}
+
+export async function getConversation(
+	conversationId: string,
+	options?: { dirs?: Partial<BridgeDirsConfig> },
+): Promise<RawConversation> {
+	const res = await callConversationRpc<{ conversation?: RawConversation } & RawConversation>(
+		"GetConversation",
+		{ conversationId },
+		options,
+	);
+	const conv = (res as { conversation?: RawConversation }).conversation ?? (res as RawConversation);
+	if (!conv?.id) throw new Error(`GetConversation 返回异常（缺少会话 ${conversationId}）`);
+	return conv;
+}
+
+/** 列出桌面端会话（ConversationService/ListConversations，含分页、归档、子代理与过滤） */
 export async function listDesktopSessions(options?: {
 	limit?: number;
 	includeSubagents?: boolean;
@@ -400,412 +696,347 @@ export async function listDesktopSessions(options?: {
 	parentConversationId?: string;
 	dirs?: Partial<BridgeDirsConfig>;
 }): Promise<DesktopSessionSummary[]> {
-	const dirs = options?.dirs;
-	const annDir = getDesktopAnnotationsDir(dirs);
-	const limit = Math.max(1, Math.min(options?.limit ?? 30, 500));
-	const summaries = await readDesktopSummaryRows(dirs);
-
-	const ids = new Set<string>(summaries.keys());
-	if (fs.existsSync(annDir)) {
-		for (const f of fs.readdirSync(annDir)) {
-			if (f.endsWith(".pbtxt")) ids.add(f.slice(0, -6));
-		}
+	const limit = Math.max(1, Math.min(options?.limit ?? 30, 200));
+	const wantArchived = Boolean(options?.includeArchived);
+	const fetched: RawConversation[] = [];
+	let pageToken: string | undefined;
+	const maxPages = 5;
+	for (let page = 0; page < maxPages; page++) {
+		const body: Record<string, unknown> = {
+			pageSize: 100,
+			includeArchived: wantArchived,
+		};
+		if (options?.parentConversationId !== undefined) body.parentConversationId = options.parentConversationId;
+		if (pageToken) body.pageToken = pageToken;
+		const res = await callConversationRpc<{ conversations?: RawConversation[]; nextPageToken?: string }>(
+			"ListConversations",
+			body,
+			{ dirs: options?.dirs },
+		);
+		fetched.push(...(res.conversations ?? []));
+		pageToken = res.nextPageToken || undefined;
+		if (!pageToken) break;
 	}
 
-	const all: DesktopSessionSummary[] = [];
-	for (const conversationId of ids) {
-		if (!/^[0-9a-f-]{36}$/i.test(conversationId)) continue;
-		const row = summaries.get(conversationId);
-		const ann = readAnnotation(annDir, conversationId);
-		const transcriptPath = getTranscriptPath(conversationId, dirs);
+	// ListConversations 默认不返回子代理会话；需要时对顶层会话逐个按 parentConversationId 查
+	let children: RawConversation[] = [];
+	if (options?.includeSubagents && options?.parentConversationId === undefined) {
+		const topIds = fetched
+			.filter((c) => !c.metadata?.parentConversationId)
+			.slice(0, 50)
+			.map((c) => c.id);
+		const childLists = await Promise.all(
+			topIds.map((pid) =>
+				callConversationRpc<{ conversations?: RawConversation[] }>(
+					"ListConversations",
+					{ pageSize: 100, includeArchived: wantArchived, parentConversationId: pid },
+					{ dirs: options?.dirs },
+				)
+					.then((r) => r.conversations ?? [])
+					.catch(() => []),
+			),
+		);
+		children = childLists.flat();
+	}
 
-		let lastModifiedMs = ann.lastViewedMs;
-		if (row?.last_modified_time) {
-			const t = Date.parse(row.last_modified_time);
-			if (!Number.isNaN(t) && t > lastModifiedMs) lastModifiedMs = t;
-		}
-		if (transcriptPath) {
-			try {
-				const st = fs.statSync(transcriptPath);
-				if (st.mtimeMs > lastModifiedMs) lastModifiedMs = st.mtimeMs;
-			} catch {
-				// ignore
-			}
-		}
-
-		const stepCount = row?.step_count ?? 0;
-		const title = ann.title || row?.title?.trim() || "";
-		if (stepCount === 0 && !transcriptPath && !title) continue;
-		if (title.startsWith(RELAY_TITLE_PREFIX)) continue;
-
-		const workspacePath = parseWorkspacePath(row?.workspace_uris);
-		const projectId = row?.project_id || undefined;
-		const parent = row?.parent_conversation_id || undefined;
-		const status = row?.status ?? "";
-
-		all.push({
-			conversationId,
-			title: title || (parent ? "(子代理)" : "(无标题)"),
-			projectId,
-			projectName: workspacePath ? path.basename(workspacePath.replace(/\/+$/, "")) : projectId,
-			workspacePath,
-			stepCount,
-			runStatus: /RUNNING/.test(status) ? "running" : /IDLE/.test(status) ? "idle" : "unknown",
-			parentConversationId: parent,
-			isSubagent: Boolean(parent),
-			archived: ann.archived,
-			lastViewedAt: ann.lastViewedMs > 0 ? new Date(ann.lastViewedMs).toISOString() : undefined,
-			lastViewedMs: ann.lastViewedMs,
-			lastModifiedAt: lastModifiedMs > 0 ? new Date(lastModifiedMs).toISOString() : undefined,
-			lastModifiedMs,
-		});
+	const byId = new Map<string, RawConversation>();
+	for (const c of [...fetched, ...children]) {
+		if (c?.id) byId.set(c.id, c);
 	}
 
 	const project = options?.project?.trim().toLowerCase();
 	const query = options?.query?.trim().toLowerCase();
-	const filtered = all.filter((s) => {
-		if (options?.parentConversationId) return s.parentConversationId === options.parentConversationId;
-		if (s.isSubagent && !options?.includeSubagents) return false;
-		if (s.archived && !options?.includeArchived) return false;
-		if (
-			project &&
-			!(s.projectName ?? "").toLowerCase().includes(project) &&
-			!(s.projectId ?? "").toLowerCase().includes(project) &&
-			!(s.workspacePath ?? "").toLowerCase().includes(project)
-		) {
-			return false;
-		}
-		if (query && !s.title.toLowerCase().includes(query) && !s.conversationId.startsWith(query)) return false;
-		return true;
-	});
+	const sessions = [...byId.values()]
+		.map(conversationToSession)
+		.filter((s) => {
+			if (!wantArchived && s.archived) return false;
+			if (options?.parentConversationId !== undefined) return s.parentConversationId === options.parentConversationId;
+			if (s.isSubagent && !options?.includeSubagents) return false;
+			if (
+				project &&
+				!(s.projectName ?? "").toLowerCase().includes(project) &&
+				!(s.projectId ?? "").toLowerCase().includes(project) &&
+				!(s.workspacePath ?? "").toLowerCase().includes(project)
+			) {
+				return false;
+			}
+			if (query && !s.title.toLowerCase().includes(query) && !s.conversationId.startsWith(query)) return false;
+			return true;
+		});
 
-	filtered.sort((a, b) => b.lastModifiedMs - a.lastModifiedMs);
-	return filtered.slice(0, limit);
+	sessions.sort((a, b) => b.lastModifiedMs - a.lastModifiedMs);
+	return sessions.slice(0, limit);
+}
+
+interface RemoteConversationMetadata {
+	workspaces?: Array<{ workspaceFolderAbsoluteUri?: string }>;
+	createdAt?: string;
+	rootConversationId?: string;
+	projectId?: string;
 }
 
 export async function getDesktopSession(
 	conversationId: string,
-	dirsOverride?: Partial<BridgeDirsConfig>,
+	options?: { dirs?: Partial<BridgeDirsConfig> },
 ): Promise<DesktopSessionSummary | undefined> {
-	const sessions = await listDesktopSessions({
-		limit: 500,
-		includeSubagents: true,
-		includeArchived: true,
-		dirs: dirsOverride,
-	});
-	return sessions.find((s) => s.conversationId === conversationId);
+	const id = conversationId?.trim();
+	if (!id) return undefined;
+	if (!id.startsWith("rc~")) {
+		try {
+			const conv = await getConversation(id, options);
+			return conversationToSession(conv);
+		} catch (err) {
+			const notFound =
+				(err instanceof DesktopRpcError && err.status === 404) ||
+				(err instanceof Error && /not_found|not found|不存在/i.test(err.message));
+			if (!notFound) throw err;
+		}
+	}
+	// 本地找不到：尝试 Remote Control 会话（rc~<instanceId>~<rawId>）
+	const qualified = await resolveRemoteQualifiedId(id, options);
+	if (!qualified) return undefined;
+	try {
+		const res = await callLanguageServerRpc<{ metadata?: RemoteConversationMetadata }>(
+			"GetConversationMetadata",
+			{ conversationId: qualified },
+			{ dirs: options?.dirs, timeoutMs: 15000 },
+		);
+		const m = res.metadata ?? {};
+		const wsUri = m.workspaces?.[0]?.workspaceFolderAbsoluteUri;
+		const workspacePath = wsUri?.startsWith("file://") ? decodeURIComponent(new URL(wsUri).pathname) : undefined;
+		const created = m.createdAt;
+		return {
+			conversationId: qualified,
+			title: "(remote conversation)",
+			projectId: m.projectId,
+			projectName: workspacePath ? path.basename(workspacePath.replace(/\/+$/, "")) : m.projectId,
+			workspacePath,
+			runStatus: "unknown",
+			parentConversationId: undefined,
+			rootConversationId: m.rootConversationId,
+			isSubagent: false,
+			archived: false,
+			tags: [],
+			createTime: created,
+			lastModifiedAt: created,
+			lastModifiedMs: created ? Date.parse(created) || 0 : 0,
+			remote: true,
+		};
+	} catch {
+		return undefined;
+	}
 }
 
 /** 最近活动的顶层会话（未指定 conversationId 时查询类工具的默认目标） */
 export async function getMostRecentDesktopSession(
-	dirsOverride?: Partial<BridgeDirsConfig>,
+	options?: { dirs?: Partial<BridgeDirsConfig> },
 ): Promise<DesktopSessionSummary | undefined> {
-	return (await listDesktopSessions({ limit: 1, dirs: dirsOverride }))[0];
+	return (await listDesktopSessions({ limit: 1, dirs: options?.dirs }))[0];
 }
 
-/**
- * 解析新建对话所属的桌面端项目：优先用 project（名称/ID/路径片段），否则按 Pi 工作目录匹配项目工作区。
- */
-export async function resolveDesktopProject(
-	options: { project?: string; cwd?: string; dirs?: Partial<BridgeDirsConfig> },
-): Promise<{ projectId: string; projectName?: string; workspacePath?: string } | undefined> {
-	const sessions = await listDesktopSessions({
-		limit: 500,
-		includeSubagents: true,
-		includeArchived: true,
-		dirs: options.dirs,
-	});
-	const projects = new Map<string, { projectId: string; projectName?: string; workspacePath?: string }>();
-	for (const s of sessions) {
-		if (s.projectId && !projects.has(s.projectId)) {
-			projects.set(s.projectId, { projectId: s.projectId, projectName: s.projectName, workspacePath: s.workspacePath });
-		}
-	}
-	const list = [...projects.values()];
-
-	const wanted = options.project?.trim().toLowerCase();
-	if (wanted) {
-		return (
-			list.find((p) => p.projectId.toLowerCase() === wanted) ??
-			list.find((p) => (p.projectName ?? "").toLowerCase() === wanted) ??
-			list.find((p) => (p.workspacePath ?? "").toLowerCase().includes(wanted))
-		);
-	}
-
-	const cwd = options.cwd ? path.resolve(options.cwd) : undefined;
-	if (!cwd) return undefined;
-	let best: (typeof list)[number] | undefined;
-	for (const p of list) {
-		const wp = p.workspacePath?.replace(/\/+$/, "");
-		if (!wp) continue;
-		if ((cwd === wp || cwd.startsWith(`${wp}/`)) && (!best || wp.length > (best.workspacePath?.length ?? 0))) {
-			best = p;
-		}
-	}
-	return best;
-}
-
-// ---------------------------------------------------------------------------
-// transcript 尾部读取（后台进程与进度显示用）
-// ---------------------------------------------------------------------------
-
-export interface RawTranscriptEntry {
-	step_index?: number | string;
-	source?: string;
-	type?: string;
-	status?: string;
-	created_at?: string;
-	content?: string;
-	thinking?: string;
-	tool_calls?: unknown;
-	model?: string;
-	exit_code?: number | string;
-	error?: string;
-}
-
-function parseJsonLines(raw: string): RawTranscriptEntry[] {
-	const out: RawTranscriptEntry[] = [];
-	for (const line of raw.split(/\r?\n/)) {
-		const trimmed = line.trim();
-		if (!trimmed) continue;
-		try {
-			out.push(JSON.parse(trimmed) as RawTranscriptEntry);
-		} catch {
-			// 忽略写到一半的行
-		}
-	}
-	return out;
-}
-
-export function readTranscriptTail(
-	conversationId: string,
-	dirsOverride?: Partial<BridgeDirsConfig>,
-	maxBytes = POLL_TAIL_BYTES,
-): RawTranscriptEntry[] {
-	const filePath = getTranscriptPath(conversationId, dirsOverride);
-	if (!filePath) return [];
-	let fd: number | undefined;
+export async function listProjects(options?: { dirs?: Partial<BridgeDirsConfig> }): Promise<string[]> {
 	try {
-		const size = fs.statSync(filePath).size;
-		const start = Math.max(0, size - maxBytes);
-		const len = size - start;
-		const buf = Buffer.alloc(len);
-		fd = fs.openSync(filePath, "r");
-		fs.readSync(fd, buf, 0, len, start);
-		let text = buf.toString("utf8");
-		if (start > 0) {
-			const nl = text.indexOf("\n");
-			text = nl >= 0 ? text.slice(nl + 1) : "";
-		}
-		return parseJsonLines(text);
+		const res = await callLanguageServerRpc<{ projectIds?: string[] }>("ListProjects", {}, options);
+		return res.projectIds ?? [];
 	} catch {
 		return [];
-	} finally {
-		if (fd !== undefined) {
-			try {
-				fs.closeSync(fd);
-			} catch {
-				// ignore
-			}
-		}
 	}
-}
-
-export function stepIndexOf(e: RawTranscriptEntry, fallback: number): number {
-	const n = Number(e.step_index);
-	return Number.isFinite(n) ? n : fallback;
-}
-
-export function lastStepIndex(entries: RawTranscriptEntry[]): number {
-	let max = -1;
-	entries.forEach((e, i) => {
-		max = Math.max(max, stepIndexOf(e, i));
-	});
-	return max;
-}
-
-function hasToolCalls(e: RawTranscriptEntry): boolean {
-	if (Array.isArray(e.tool_calls)) return e.tool_calls.length > 0;
-	return typeof e.tool_calls === "string" && e.tool_calls.trim().length > 2;
-}
-
-/** 找到 afterStep 之后、由指定中继对话（sender=<relayId>）送达的 SYSTEM_MESSAGE，兼容旧 marker 匹配 */
-export function findMarkerStep(entries: RawTranscriptEntry[], marker: string, afterStep: number): number | undefined {
-	for (let i = entries.length - 1; i >= 0; i--) {
-		const e = entries[i];
-		const idx = stepIndexOf(e, i);
-		if (idx <= afterStep) break;
-		if ((e.type === "SYSTEM_MESSAGE" || e.type === "USER_INPUT") && (e.content ?? "").includes(marker)) {
-			return idx;
-		}
-	}
-	return undefined;
 }
 
 /**
- * 提取 afterStep 之后的最终回复：
- * 1. 优先取不带工具调用的最终 PLANNER_RESPONSE.content；
- * 2. 若模型没直接输出正文、而是调用 send_message(Recipient=relayId, Message=...) 回复了中继，则从参数中兜底捞出 Message。
+ * 解析新建对话所属的桌面端项目：用 LanguageServerService/ListProjects 拿到 projectId 列表后按名称/ID 匹配。
+ * 没有显式 project 时不强猜（CreateConversation 会落到默认项目）。
  */
-export function findFinalAssistantReply(
-	entries: RawTranscriptEntry[],
-	afterStep: number,
-	relayConversationId?: string,
-): { step: number; text: string } | undefined {
-	for (let i = entries.length - 1; i >= 0; i--) {
-		const e = entries[i];
-		const idx = stepIndexOf(e, i);
-		if (idx <= afterStep) break;
-		if (
-			e.type === "PLANNER_RESPONSE" &&
-			e.status === "DONE" &&
-			typeof e.content === "string" &&
-			e.content.trim().length > 0 &&
-			!hasToolCalls(e)
-		) {
-			return { step: idx, text: e.content.trim() };
-		}
-	}
-
-	if (!relayConversationId) return undefined;
-	for (let i = entries.length - 1; i >= 0; i--) {
-		const e = entries[i];
-		const idx = stepIndexOf(e, i);
-		if (idx <= afterStep) break;
-		if (e.type !== "PLANNER_RESPONSE" || !Array.isArray(e.tool_calls)) continue;
-		for (let j = e.tool_calls.length - 1; j >= 0; j--) {
-			const call = e.tool_calls[j] as { name?: string; args?: Record<string, unknown> };
-			if (call?.name !== "send_message") continue;
-			const recipient = typeof call.args?.Recipient === "string" ? call.args.Recipient.replace(/^"|"$/g, "") : "";
-			const msg = typeof call.args?.Message === "string" ? call.args.Message.replace(/^"|"$/g, "").trim() : "";
-			if (recipient === relayConversationId && msg.length > 0) {
-				return { step: idx, text: msg };
-			}
-		}
-	}
+export async function resolveDesktopProject(options: {
+	project?: string;
+	dirs?: Partial<BridgeDirsConfig>;
+}): Promise<{ projectId: string; projectName?: string; workspacePath?: string } | undefined> {
+	const wanted = options.project?.trim().toLowerCase();
+	if (!wanted) return undefined;
+	const list = await listProjects({ dirs: options.dirs });
+	const hit = list.find((p) => p.toLowerCase() === wanted) ?? list.find((p) => p.toLowerCase().includes(wanted));
+	if (hit) return { projectId: hit, projectName: hit };
+	const sessions = await listDesktopSessions({ limit: 200, includeSubagents: true, includeArchived: true, dirs: options.dirs });
+	const project = sessions.find(
+		(s) =>
+			(s.projectId ?? "").toLowerCase() === wanted ||
+			(s.projectName ?? "").toLowerCase() === wanted ||
+			(s.workspacePath ?? "").toLowerCase().includes(wanted),
+	);
+	if (project?.projectId) return { projectId: project.projectId, projectName: project.projectName };
 	return undefined;
 }
 
-export function peekProgress(
-	conversationId: string,
-	afterStep: number,
-	dirsOverride?: Partial<BridgeDirsConfig>,
-): { latestText?: string; lastTool?: string; steps: number } {
-	const entries = readTranscriptTail(conversationId, dirsOverride);
-	let latestText: string | undefined;
-	let lastTool: string | undefined;
-	let steps = 0;
-	entries.forEach((e, i) => {
-		if (stepIndexOf(e, i) <= afterStep) return;
-		steps++;
-		if (e.type !== "PLANNER_RESPONSE") return;
-		if (typeof e.content === "string" && e.content.trim()) latestText = e.content.trim();
-		if (Array.isArray(e.tool_calls) && e.tool_calls.length > 0) {
-			const last = e.tool_calls[e.tool_calls.length - 1] as { name?: string };
-			if (last?.name) lastTool = last.name;
-		}
-	});
-	return { latestText, lastTool, steps };
-}
-
-// ---------------------------------------------------------------------------
-// Pi 侧等待（fs.watch 事件驱动，文件一变立刻唤醒；保底 5s 兜底）
-// ---------------------------------------------------------------------------
-
-function waitForFsChange(
-	watchPaths: readonly string[],
-	maxWaitMs: number,
-	signal?: AbortSignal,
-): Promise<void> {
-	return new Promise((resolve) => {
-		let settled = false;
-		const watchers: fs.FSWatcher[] = [];
-		const done = () => {
-			if (settled) return;
-			settled = true;
-			clearTimeout(timer);
-			signal?.removeEventListener("abort", done);
-			for (const w of watchers) {
-				try {
-					w.close();
-				} catch {
-					// ignore
-				}
-			}
-			resolve();
-		};
-
-		const timer = setTimeout(done, Math.max(50, maxWaitMs));
-		if (signal) {
-			if (signal.aborted) {
-				done();
-				return;
-			}
-			signal.addEventListener("abort", done, { once: true });
-		}
-
-		for (const p of new Set(watchPaths)) {
-			if (!p || !fs.existsSync(p)) continue;
-			try {
-				const w = fs.watch(p, () => done());
-				w.on("error", () => {});
-				watchers.push(w);
-			} catch {
-				// 忽略不支持监听的路径，靠保底 timer 兜底
-			}
-		}
-	});
-}
-
-export async function waitForDesktopRequest(options: {
-	requestId: string;
-	timeoutSeconds?: number;
-	signal?: AbortSignal;
+export async function createDesktopConversation(options: {
+	projectId?: string;
+	title?: string;
+	model?: string;
+	tags?: string[];
+	promptText?: string;
 	dirs?: Partial<BridgeDirsConfig>;
-	onProgress?: (statusText: string) => void;
-}): Promise<DesktopBridgeRequest> {
-	const timeoutMs = Math.max(10, Math.min(options.timeoutSeconds ?? 600, 7200)) * 1000;
-	const deadline = Date.now() + timeoutMs;
-	const inboxDir = getInboxDir(options.dirs);
-	fs.mkdirSync(inboxDir, { recursive: true });
-	let lastReported = "";
+}): Promise<RawConversation> {
+	const body: Record<string, unknown> = {};
+	if (options.projectId) body.projectId = options.projectId;
+	if (options.title) body.title = options.title;
+	if (options.model) body.model = options.model;
+	if (options.tags?.length) body.tags = options.tags;
+	if (options.promptText) body.prompt = [{ text: options.promptText }];
+	const res = await callConversationRpc<{ conversation?: RawConversation }>("CreateConversation", body, {
+		dirs: options.dirs,
+	});
+	if (!res.conversation?.id) throw new Error("CreateConversation 未返回会话 ID");
+	return res.conversation;
+}
 
-	while (Date.now() < deadline) {
-		if (options.signal?.aborted) {
-			cancelDesktopRequest(options.requestId, options.dirs);
-			throw new Error("已取消等待 Antigravity 桌面端回复。");
-		}
-
-		const latest = readDesktopRequest(options.requestId, options.dirs);
-		if (!latest) throw new Error(`请求 ${options.requestId} 不存在（可能已被清空）`);
-		if (latest.status === "done") return latest;
-		if (latest.status === "error") throw new Error(latest.error || "Antigravity 桌面端执行失败");
-
-		const conv = latest.conversationId ? latest.conversationId.slice(0, 8) : "";
-		let msg: string;
-		if (latest.status === "pending") {
-			msg = "等待后台桥接进程处理...";
-		} else if (latest.status === "relaying") {
-			msg = `正在把消息投递到对话 ${conv}...`;
-		} else {
-			const p = peekProgress(latest.conversationId ?? "", latest.matchedStep ?? -1, options.dirs);
-			msg = `对话 ${conv} 执行中：已 ${p.steps} 步${p.lastTool ? `，最近工具 ${p.lastTool}` : ""}${p.latestText ? `\n${p.latestText.slice(-600)}` : ""}`;
-		}
-		if (msg !== lastReported) {
-			lastReported = msg;
-			options.onProgress?.(msg);
-		}
-
-		const watchTargets = [inboxDir];
-		if (latest.conversationId) {
-			const tp = getTranscriptPath(latest.conversationId, options.dirs);
-			if (tp) watchTargets.push(path.dirname(tp));
-		}
-		const remaining = Math.min(5000, Math.max(100, deadline - Date.now()));
-		await waitForFsChange(watchTargets, remaining, options.signal);
-	}
-
-	throw new Error(
-		`等待超时（${Math.round(timeoutMs / 1000)}s），请求 ${options.requestId} 仍在进行，可稍后用 agy_bridge(action="get_request") 查结果。`,
+/** 向已有会话发送一条用户消息（LanguageServerService/SendUserCascadeMessage） */
+export async function sendUserMessage(
+	conversationId: string,
+	text: string,
+	options?: { dirs?: Partial<BridgeDirsConfig> },
+): Promise<void> {
+	await callLanguageServerRpc(
+		"SendUserCascadeMessage",
+		{ cascadeId: conversationId, items: [{ text }] },
+		{ dirs: options?.dirs },
 	);
+}
+
+// ---------------------------------------------------------------------------
+// 异步请求记录（仅 Pi 侧记录 conversationId + baseline，结果实时由 RPC 查询）
+// ---------------------------------------------------------------------------
+
+export interface PendingRequest {
+	requestId: string;
+	kind: "new" | "send";
+	conversationId: string;
+	baselineStep: number;
+	prompt?: string;
+	cwd: string;
+	createdAt: string;
+	createdAtMs: number;
+	status: "dispatched" | "done" | "error" | "cancelled";
+	response?: string;
+	error?: string;
+	cancelled?: boolean;
+	completedAt?: string;
+}
+
+export function getRequestPath(requestId: string, dirsOverride?: Partial<BridgeDirsConfig>): string {
+	return path.join(getRequestsDir(dirsOverride), `${requestId}.json`);
+}
+
+export function createPendingRequest(
+	options: Omit<PendingRequest, "requestId" | "status" | "createdAt" | "createdAtMs"> & {
+		dirs?: Partial<BridgeDirsConfig>;
+	},
+): PendingRequest {
+	const { dirs, ...fields } = options;
+	const now = Date.now();
+	const req: PendingRequest = {
+		...fields,
+		requestId: crypto.randomUUID(),
+		status: "dispatched",
+		createdAt: new Date(now).toISOString(),
+		createdAtMs: now,
+	};
+	writeJsonAtomic(getRequestPath(req.requestId, dirs), req);
+	return req;
+}
+
+export function readPendingRequest(
+	requestId: string,
+	dirsOverride?: Partial<BridgeDirsConfig>,
+): PendingRequest | undefined {
+	try {
+		const p = getRequestPath(requestId, dirsOverride);
+		if (!fs.existsSync(p)) return undefined;
+		return JSON.parse(fs.readFileSync(p, "utf8")) as PendingRequest;
+	} catch {
+		return undefined;
+	}
+}
+
+export function updatePendingRequest(
+	requestId: string,
+	patch: Partial<PendingRequest>,
+	dirsOverride?: Partial<BridgeDirsConfig>,
+): PendingRequest | undefined {
+	const cur = readPendingRequest(requestId, dirsOverride);
+	if (!cur) return undefined;
+	if ((cur.status === "done" || cur.status === "error" || cur.status === "cancelled") && patch.status === undefined) {
+		return cur;
+	}
+	const next: PendingRequest = { ...cur, ...patch };
+	writeJsonAtomic(getRequestPath(requestId, dirsOverride), next);
+	return next;
+}
+
+export function listPendingRequests(
+	limit = 30,
+	dirsOverride?: Partial<BridgeDirsConfig>,
+): PendingRequest[] {
+	const dir = getRequestsDir(dirsOverride);
+	if (!fs.existsSync(dir)) return [];
+	const items: PendingRequest[] = [];
+	for (const f of fs.readdirSync(dir)) {
+		if (!f.endsWith(".json")) continue;
+		try {
+			const parsed = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")) as PendingRequest;
+			if (parsed?.requestId) items.push(parsed);
+		} catch {
+			// ignore
+		}
+	}
+	items.sort((a, b) => (b.createdAtMs ?? 0) - (a.createdAtMs ?? 0));
+	return items.slice(0, limit);
+}
+
+export function clearPendingRequests(dirsOverride?: Partial<BridgeDirsConfig>): number {
+	const dir = getRequestsDir(dirsOverride);
+	if (!fs.existsSync(dir)) return 0;
+	let count = 0;
+	for (const f of fs.readdirSync(dir)) {
+		if (!f.endsWith(".json")) continue;
+		try {
+			fs.rmSync(path.join(dir, f), { force: true });
+			count++;
+		} catch {
+			// ignore
+		}
+	}
+	return count;
+}
+
+/** 取消：经 RPC 停掉会话运行，并标记记录为已取消 */
+export async function cancelPendingRequest(
+	requestId: string,
+	dirsOverride?: Partial<BridgeDirsConfig>,
+): Promise<{ request?: PendingRequest; note: string }> {
+	const cur = readPendingRequest(requestId, dirsOverride);
+	if (!cur) return { note: "请求不存在" };
+	if (cur.status === "done" || cur.status === "error" || cur.status === "cancelled") {
+		return { request: cur, note: `请求已结束（${cur.status}），无需取消` };
+	}
+	let rpcNote = "";
+	try {
+		await callLanguageServerRpc(
+			"ForceStopCascadeTree",
+			{ conversationId: cur.conversationId },
+			{ dirs: dirsOverride },
+		);
+		rpcNote = "已通过 RPC 请求停止该会话运行。";
+	} catch (err) {
+		rpcNote = `停止 RPC 调用失败：${err instanceof Error ? err.message : String(err)}`;
+	}
+	const updated = updatePendingRequest(
+		requestId,
+		{
+			status: "cancelled",
+			cancelled: true,
+			error: "Cancelled by Pi",
+			completedAt: new Date().toISOString(),
+		},
+		dirsOverride,
+	);
+	return { request: updated, note: `已取消。${rpcNote}` };
 }

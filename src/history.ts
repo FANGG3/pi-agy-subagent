@@ -1,13 +1,22 @@
-import * as fs from "node:fs";
+/**
+ * 会话历史、搜索与产出文件：全部通过 Desktop RPC 实现。
+ * - 历史步骤：LanguageServerService/GetCascadeTrajectorySteps
+ * - 跨会话搜索：LanguageServerService/SearchConversations（regex / 指定会话时回退到逐步过滤）
+ * - 产出文件：LanguageServerService/ReadDir + ReadFile
+ */
 import * as path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
 	type BridgeDirsConfig,
 	type DesktopSessionSummary,
-	type RawTranscriptEntry,
+	DesktopRpcError,
+	callLanguageServerRpc,
+	getConversation,
 	getDesktopBrainDir,
+	getDesktopSession,
 	getMostRecentDesktopSession,
-	getTranscriptPath,
 	listDesktopSessions,
+	resolveRemoteQualifiedId,
 } from "./desktop-bridge.ts";
 
 /** 可选附加内容；默认只看用户消息和助手文字回复 */
@@ -24,6 +33,7 @@ export interface HistoryStep {
 	toolCalls?: Array<{ name: string; args: string }>;
 	model?: string;
 	exitCode?: number;
+	status?: string;
 }
 
 export interface SearchMatch {
@@ -36,115 +46,144 @@ export interface SearchMatch {
 	snippet: string;
 }
 
+export interface ConversationReply {
+	stepIndex: number;
+	text: string;
+}
+
+export interface ConversationProgress {
+	conversationId: string;
+	runState: string;
+	running: boolean;
+	reply?: ConversationReply;
+	progress: { latestText?: string; lastTool?: string; steps: number };
+	totalSteps: number;
+	lastStepIndex: number;
+}
+
 // ---------------------------------------------------------------------------
-// 解析与缓存
+// RPC 原始步骤 → HistoryStep
 // ---------------------------------------------------------------------------
 
-const cache = new Map<string, { mtimeMs: number; size: number; steps: HistoryStep[] }>();
-const CACHE_MAX = 6;
-
-function extractUserText(content: string): string {
-	const blocks = [...content.matchAll(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/g)].map((m) => m[1]);
-	if (blocks.length > 0) return blocks.join("\n\n").trim();
-	return content.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, "").trim();
+interface RawStep {
+	type?: string;
+	status?: string;
+	metadata?: {
+		createdAt?: string;
+		source?: string;
+		generatorModel?: string;
+		modelUsage?: { model?: string };
+		sourceTrajectoryStepInfo?: { stepIndex?: number; cascadeId?: string };
+	};
+	userInput?: { items?: Array<{ text?: string }>; userResponse?: string };
+	plannerResponse?: {
+		response?: string;
+		modifiedResponse?: string;
+		thinking?: string;
+		toolCalls?: Array<{ name?: string; argumentsJson?: string }>;
+	};
+	systemMessage?: { message?: string };
+	runCommand?: { commandLine?: string; combinedOutput?: { full?: string }; exitCode?: number };
+	viewFile?: { content?: string; absolutePathUri?: string };
+	[k: string]: unknown;
 }
 
-function parseToolCalls(raw: unknown): Array<{ name: string; args: string }> | undefined {
-	if (raw === undefined || raw === null) return undefined;
-	let list: unknown = raw;
-	if (typeof raw === "string") {
-		try {
-			list = JSON.parse(raw);
-		} catch {
-			return raw.trim() ? [{ name: "?", args: raw }] : undefined;
-		}
+function rawStepIndex(raw: RawStep, fallbackIdx: number): number {
+	const idx = raw.metadata?.sourceTrajectoryStepInfo?.stepIndex;
+	return typeof idx === "number" && Number.isFinite(idx) ? idx : fallbackIdx;
+}
+
+function stepPayloadText(raw: RawStep): string {
+	const skip = new Set(["type", "status", "metadata"]);
+	const payload: Record<string, unknown> = {};
+	for (const [k, v] of Object.entries(raw)) {
+		if (!skip.has(k) && v !== undefined) payload[k] = v;
 	}
-	if (!Array.isArray(list) || list.length === 0) return undefined;
-	return list.map((c) => {
-		const call = c as { name?: string; args?: unknown };
-		return {
-			name: call?.name ?? "?",
-			args: typeof call?.args === "string" ? call.args : JSON.stringify(call?.args ?? {}),
-		};
-	});
-}
-
-function normalizeStep(e: RawTranscriptEntry, fallbackIdx: number): HistoryStep {
-	const n = Number(e.step_index);
-	const stepIndex = Number.isFinite(n) ? n : fallbackIdx;
-	const createdAt = e.created_at ?? "";
-	const content = typeof e.content === "string" ? e.content : "";
-	const exitN = Number(e.exit_code);
-	const exitCode = e.exit_code !== undefined && Number.isFinite(exitN) ? exitN : undefined;
-
-	switch (e.type) {
-		case "USER_INPUT":
-			return { stepIndex, kind: "user", createdAt, text: extractUserText(content) };
-		case "PLANNER_RESPONSE":
-			return {
-				stepIndex,
-				kind: "assistant",
-				createdAt,
-				text: content.trim(),
-				thinking: e.thinking?.trim() || undefined,
-				toolCalls: parseToolCalls(e.tool_calls),
-				model: e.model,
-			};
-		case "CHECKPOINT":
-			return { stepIndex, kind: "checkpoint", createdAt, text: content.trim() };
-		case "ERROR_MESSAGE":
-			return { stepIndex, kind: "error", createdAt, text: (e.error ?? content).trim() };
-		case "SYSTEM_MESSAGE":
-			return { stepIndex, kind: "system", createdAt, text: content.trim() };
-		default:
-			return {
-				stepIndex,
-				kind: e.source === "MODEL" ? "tool" : "system",
-				createdAt,
-				text: content.trim(),
-				exitCode,
-			};
-	}
-}
-
-export function loadConversationSteps(
-	conversationId: string,
-	dirsOverride?: Partial<BridgeDirsConfig>,
-): HistoryStep[] {
-	const tp = getTranscriptPath(conversationId, dirsOverride);
-	if (!tp) return [];
-	let st: fs.Stats;
 	try {
-		st = fs.statSync(tp);
+		return JSON.stringify(payload).slice(0, 4000);
 	} catch {
-		return [];
+		return "";
 	}
-	const cached = cache.get(tp);
-	if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached.steps;
+}
 
-	// 撤回/重试会让后续步骤复用编号，后出现的覆盖旧分支，与桌面端当前状态保持一致
+function normalizeRawStep(raw: RawStep, fallbackIdx: number): HistoryStep {
+	const stepIndex = rawStepIndex(raw, fallbackIdx);
+	const createdAt = raw.metadata?.createdAt ?? "";
+	const model = raw.metadata?.modelUsage?.model ?? raw.metadata?.generatorModel;
+	const type = raw.type ?? "";
+
+	if (type === "CORTEX_STEP_TYPE_USER_INPUT") {
+		const items = (raw.userInput?.items ?? []).map((i) => i.text?.trim() ?? "").filter(Boolean);
+		const text = items.join("\n\n") || raw.userInput?.userResponse?.trim() || "";
+		return { stepIndex, kind: "user", createdAt, text, status: raw.status };
+	}
+	if (type === "CORTEX_STEP_TYPE_PLANNER_RESPONSE") {
+		const p = raw.plannerResponse ?? {};
+		const text = (p.modifiedResponse ?? p.response ?? "").trim();
+		const thinking = p.thinking?.trim() || undefined;
+		const toolCalls = (p.toolCalls ?? [])
+			.filter((c) => c && c.name)
+			.map((c) => ({
+				name: c.name ?? "?",
+				args: typeof c.argumentsJson === "string" ? c.argumentsJson : JSON.stringify(c.argumentsJson ?? {}),
+			}));
+		return {
+			stepIndex,
+			kind: "assistant",
+			createdAt,
+			text,
+			thinking,
+			toolCalls: toolCalls.length ? toolCalls : undefined,
+			model,
+			status: raw.status,
+		};
+	}
+	if (type === "CORTEX_STEP_TYPE_SYSTEM_MESSAGE") {
+		return { stepIndex, kind: "system", createdAt, text: (raw.systemMessage?.message ?? "").trim(), status: raw.status };
+	}
+	if (type.includes("CHECKPOINT") || type.includes("SUMMARY")) {
+		return { stepIndex, kind: "checkpoint", createdAt, text: stepPayloadText(raw), status: raw.status };
+	}
+	if (type.includes("ERROR")) {
+		const errText =
+			(raw as { errorMessage?: { message?: string } }).errorMessage?.message ?? stepPayloadText(raw);
+		return { stepIndex, kind: "error", createdAt, text: errText.trim(), status: raw.status };
+	}
+	if (type === "CORTEX_STEP_TYPE_RUN_COMMAND") {
+		const rc = raw.runCommand ?? {};
+		const text = `${rc.commandLine ?? ""}\n${rc.combinedOutput?.full ?? ""}`.trim();
+		return { stepIndex, kind: "tool", createdAt, text, exitCode: rc.exitCode, status: raw.status };
+	}
+	if (type === "CORTEX_STEP_TYPE_VIEW_FILE") {
+		return {
+			stepIndex,
+			kind: "tool",
+			createdAt,
+			text: (raw.viewFile?.content ?? raw.viewFile?.absolutePathUri ?? "").trim(),
+			status: raw.status,
+		};
+	}
+	const isModel = raw.metadata?.source === "CORTEX_STEP_SOURCE_MODEL";
+	return { stepIndex, kind: isModel ? "tool" : "system", createdAt, text: stepPayloadText(raw), status: raw.status };
+}
+
+/** 从 RPC 读取一个会话的全部步骤（去重、按 stepIndex 排序） */
+export async function loadConversationSteps(
+	conversationId: string,
+	options?: { dirs?: Partial<BridgeDirsConfig> },
+): Promise<HistoryStep[]> {
+	const res = await callLanguageServerRpc<{ steps?: RawStep[] }>(
+		"GetCascadeTrajectorySteps",
+		{ cascadeId: conversationId },
+		{ dirs: options?.dirs },
+	);
+	const raw = res.steps ?? [];
 	const byIndex = new Map<number, HistoryStep>();
-	const raw = fs.readFileSync(tp, "utf8");
-	let i = 0;
-	for (const line of raw.split(/\r?\n/)) {
-		const trimmed = line.trim();
-		if (!trimmed) continue;
-		try {
-			const step = normalizeStep(JSON.parse(trimmed) as RawTranscriptEntry, i);
-			byIndex.set(step.stepIndex, step);
-		} catch {
-			// ignore partial line
-		}
-		i++;
-	}
-	const steps = [...byIndex.values()].sort((a, b) => a.stepIndex - b.stepIndex);
-
-	cache.set(tp, { mtimeMs: st.mtimeMs, size: st.size, steps });
-	if (cache.size > CACHE_MAX) {
-		const firstKey = cache.keys().next().value;
-		if (firstKey) cache.delete(firstKey);
-	}
-	return steps;
+	raw.forEach((step, i) => {
+		const normalized = normalizeRawStep(step, i);
+		byIndex.set(normalized.stepIndex, normalized);
+	});
+	return [...byIndex.values()].sort((a, b) => a.stepIndex - b.stepIndex);
 }
 
 // ---------------------------------------------------------------------------
@@ -218,18 +257,29 @@ export function parseInclude(include?: readonly string[]): Set<IncludeKind> {
 
 export async function resolveConversation(
 	conversationId?: string,
-	dirsOverride?: Partial<BridgeDirsConfig>,
+	options?: { dirs?: Partial<BridgeDirsConfig> },
 ): Promise<string> {
 	const id = conversationId?.trim();
-	if (id) {
-		if (!getTranscriptPath(id, dirsOverride)) {
-			throw new Error(`会话 ${id} 没有可读的 transcript（ID 不对或该会话尚无内容）。`);
+	if (!id) {
+		const recent = await getMostRecentDesktopSession(options);
+		if (!recent) throw new Error("没有找到桌面端会话，请显式传入 conversationId。");
+		return recent.conversationId;
+	}
+	if (id.startsWith("rc~")) return id;
+	// 本地存在则直接用；本地找不到时才尝试 Remote Control 会话（补 rc~<instanceId>~ 前缀）
+	try {
+		await callLanguageServerRpc("GetConversationMetadata", { conversationId: id }, { dirs: options?.dirs, timeoutMs: 8000 });
+		return id;
+	} catch (err) {
+		const notFound =
+			(err instanceof DesktopRpcError && err.status === 404) ||
+			(err instanceof Error && /not_found|not found/i.test(err.message));
+		if (notFound) {
+			const qualified = await resolveRemoteQualifiedId(id, { dirs: options?.dirs });
+			if (qualified) return qualified;
 		}
 		return id;
 	}
-	const recent = await getMostRecentDesktopSession(dirsOverride);
-	if (!recent) throw new Error("没有找到桌面端会话，请显式传入 conversationId。");
-	return recent.conversationId;
 }
 
 /**
@@ -245,9 +295,9 @@ export async function readHistory(options: {
 	include?: readonly string[];
 	dirs?: Partial<BridgeDirsConfig>;
 }): Promise<{ conversationId: string; totalSteps: number; lastStepIndex: number; steps: HistoryStep[] }> {
-	const conversationId = await resolveConversation(options.conversationId, options.dirs);
+	const conversationId = await resolveConversation(options.conversationId, options);
 	const include = parseInclude(options.include);
-	const all = loadConversationSteps(conversationId, options.dirs);
+	const all = await loadConversationSteps(conversationId, options);
 	const limit = Math.max(1, Math.min(options.limit ?? 20, 200));
 	const hasRange = options.fromStep !== undefined || options.toStep !== undefined;
 	const from = options.fromStep ?? Number.NEGATIVE_INFINITY;
@@ -268,14 +318,19 @@ export async function getStep(options: {
 	stepIndex: number;
 	dirs?: Partial<BridgeDirsConfig>;
 }): Promise<{ conversationId: string; step?: HistoryStep }> {
-	const conversationId = await resolveConversation(options.conversationId, options.dirs);
-	const step = loadConversationSteps(conversationId, options.dirs).find((s) => s.stepIndex === options.stepIndex);
+	const conversationId = await resolveConversation(options.conversationId, options);
+	const steps = await loadConversationSteps(conversationId, options);
+	const step = steps.find((s) => s.stepIndex === options.stepIndex);
 	return { conversationId, step };
 }
 
-/**
- * 跨会话搜索历史。默认范围：全部顶层桌面端会话；可按 conversationId / project 缩小，或包含子代理会话。
- */
+function buildSnippet(text: string, index: number, matchLen: number): string {
+	const start = Math.max(0, index - 160);
+	const end = Math.min(text.length, index + matchLen + 160);
+	return `${start > 0 ? "…" : ""}${text.slice(start, end).replace(/\s+/g, " ")}${end < text.length ? "…" : ""}`;
+}
+
+/** 跨会话搜索：优先用 Desktop 的 SearchConversations RPC；regex / 指定会话时逐会话读步骤过滤 */
 export async function searchHistory(options: {
 	query: string;
 	regex?: boolean;
@@ -288,80 +343,268 @@ export async function searchHistory(options: {
 }): Promise<{ scanned: number; matches: SearchMatch[]; truncated: boolean }> {
 	const query = options.query?.trim();
 	if (!query) throw new Error("search 需要提供 query。");
-	let pattern: RegExp;
-	try {
-		pattern = options.regex
-			? new RegExp(query, "i")
-			: new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
-	} catch (err) {
-		throw new Error(`正则无效：${err instanceof Error ? err.message : String(err)}`);
-	}
-
 	const include = parseInclude(options.include);
 	const limit = Math.max(1, Math.min(options.limit ?? 20, 100));
 
-	let sessions: DesktopSessionSummary[];
-	if (options.conversationId?.trim()) {
-		const id = options.conversationId.trim();
-		const all = await listDesktopSessions({
-			limit: 500,
-			includeSubagents: true,
-			includeArchived: true,
-			dirs: options.dirs,
-		});
-		const found = all.find((s) => s.conversationId === id);
-		sessions = [
-			found ?? {
-				conversationId: id,
-				title: "",
-				stepCount: 0,
-				runStatus: "unknown",
-				isSubagent: false,
-				archived: false,
-				lastViewedMs: 0,
-				lastModifiedMs: 0,
-			},
-		];
-	} else {
-		sessions = await listDesktopSessions({
-			limit: 200,
-			includeSubagents: options.includeSubagents,
-			project: options.project,
-			dirs: options.dirs,
-		});
-	}
-
-	const matches: SearchMatch[] = [];
-	let scanned = 0;
-	for (const s of sessions) {
-		const steps = loadConversationSteps(s.conversationId, options.dirs);
-		if (steps.length === 0) continue;
-		scanned++;
-		for (const step of steps) {
-			if (!isVisible(step, include)) continue;
-			const text = searchableText(step, include);
-			const m = pattern.exec(text);
-			if (!m) continue;
-			const start = Math.max(0, m.index - 160);
-			const end = Math.min(text.length, m.index + m[0].length + 160);
-			matches.push({
-				conversationId: s.conversationId,
-				title: s.title,
-				projectName: s.projectName,
-				stepIndex: step.stepIndex,
-				kind: step.kind,
-				createdAt: step.createdAt,
-				snippet: `${start > 0 ? "…" : ""}${text.slice(start, end).replace(/\s+/g, " ")}${end < text.length ? "…" : ""}`,
-			});
+	// 需要本地过滤的场景：正则表达式 / 指定了单个会话
+	if (options.regex || options.conversationId?.trim()) {
+		let pattern: RegExp;
+		try {
+			pattern = options.regex
+				? new RegExp(query, "i")
+				: new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+		} catch (err) {
+			throw new Error(`正则无效：${err instanceof Error ? err.message : String(err)}`);
 		}
+		const sessions: DesktopSessionSummary[] = [];
+		const targetId = options.conversationId?.trim();
+		if (targetId) {
+			const found = await getDesktopSession(targetId, { dirs: options.dirs });
+			sessions.push(
+				found ?? {
+					conversationId: targetId,
+					title: "",
+					runStatus: "unknown",
+					isSubagent: false,
+					archived: false,
+					tags: [],
+					lastModifiedMs: 0,
+				},
+			);
+		} else {
+			sessions.push(
+				...(await listDesktopSessions({
+					limit: 200,
+					includeSubagents: options.includeSubagents,
+					project: options.project,
+					dirs: options.dirs,
+				})),
+			);
+		}
+		const matches: SearchMatch[] = [];
+		let scanned = 0;
+		for (const s of sessions) {
+			let steps: HistoryStep[];
+			try {
+				steps = await loadConversationSteps(s.conversationId, options);
+			} catch {
+				continue;
+			}
+			if (steps.length === 0) continue;
+			scanned++;
+			for (const step of steps) {
+				if (!isVisible(step, include)) continue;
+				const text = searchableText(step, include);
+				const m = pattern.exec(text);
+				if (!m) continue;
+				matches.push({
+					conversationId: s.conversationId,
+					title: s.title,
+					projectName: s.projectName,
+					stepIndex: step.stepIndex,
+					kind: step.kind,
+					createdAt: step.createdAt,
+					snippet: buildSnippet(text, m.index, m[0].length),
+				});
+			}
+		}
+		matches.sort((a, b) => Date.parse(b.createdAt || "0") - Date.parse(a.createdAt || "0"));
+		return { scanned, matches: matches.slice(0, limit), truncated: matches.length > limit };
 	}
 
+	// 服务端搜索 RPC
+	const sessions = await listDesktopSessions({ limit: 200, includeSubagents: true, includeArchived: true, dirs: options.dirs });
+	const sessionMap = new Map(sessions.map((s) => [s.conversationId, s]));
+	const res = await callLanguageServerRpc<{
+		results?: Array<{
+			cascadeId?: string;
+			title?: string;
+			snippet?: string;
+			lastModifiedTime?: string;
+			matchedStepIndex?: number;
+		}>;
+	}>("SearchConversations", { query, limit: 100 }, { dirs: options.dirs });
+
+	const project = options.project?.trim().toLowerCase();
+	const stepCache = new Map<string, HistoryStep[]>();
+	const matches: SearchMatch[] = [];
+	for (const r of res.results ?? []) {
+		const id = r.cascadeId;
+		if (!id) continue;
+		const session = sessionMap.get(id);
+		if (session?.isSubagent && !options.includeSubagents) continue;
+		if (session?.archived) continue;
+		if (
+			project &&
+			!(session?.projectName ?? "").toLowerCase().includes(project) &&
+			!(session?.projectId ?? "").toLowerCase().includes(project)
+		) {
+			continue;
+		}
+		let steps = stepCache.get(id);
+		if (!steps) {
+			try {
+				steps = await loadConversationSteps(id, options);
+			} catch {
+				steps = [];
+			}
+			stepCache.set(id, steps);
+		}
+		const matchedIdx = typeof r.matchedStepIndex === "number" ? r.matchedStepIndex : undefined;
+		let step = matchedIdx !== undefined ? steps.find((s) => s.stepIndex === matchedIdx) : undefined;
+		if (step && !isVisible(step, include)) continue;
+		if (!step) {
+			const q = query.toLowerCase();
+			step = steps.find((s) => isVisible(s, include) && searchableText(s, include).toLowerCase().includes(q));
+		}
+		const trimmedSnippet = (r.snippet ?? "").trim();
+		if (!step && !trimmedSnippet) continue;
+		matches.push({
+			conversationId: id,
+			title: r.title || session?.title || "",
+			projectName: session?.projectName,
+			stepIndex: step?.stepIndex ?? matchedIdx ?? -1,
+			kind: step?.kind ?? "assistant",
+			createdAt: step?.createdAt || r.lastModifiedTime || "",
+			snippet: trimmedSnippet || (step ? step.text.slice(0, 320) : ""),
+		});
+	}
 	matches.sort((a, b) => Date.parse(b.createdAt || "0") - Date.parse(a.createdAt || "0"));
-	return { scanned, matches: matches.slice(0, limit), truncated: matches.length > limit };
+	return {
+		scanned: sessions.length,
+		matches: matches.slice(0, limit),
+		truncated: (res.results?.length ?? 0) >= 100 || matches.length > limit,
+	};
 }
 
 // ---------------------------------------------------------------------------
-// 产出文件（brain/<id> 下的 artifact / scratch 等）
+// 等待回复（RPC：GetConversation + GetCascadeTrajectorySteps）
+// ---------------------------------------------------------------------------
+
+export async function pollConversationProgress(
+	conversationId: string,
+	baselineStep: number,
+	options?: { dirs?: Partial<BridgeDirsConfig> },
+): Promise<ConversationProgress> {
+	const conv = await getConversation(conversationId, options);
+	const steps = await loadConversationSteps(conversationId, options);
+	const runState = conv.state?.runState ?? "";
+	const running = /RUNNING|CANCELLING/.test(runState);
+	const after = steps.filter((s) => s.stepIndex > baselineStep);
+
+	let reply: ConversationReply | undefined;
+	let latestText: string | undefined;
+	let lastTool: string | undefined;
+	for (const s of after) {
+		if (s.kind === "assistant") {
+			if (s.text) {
+				latestText = s.text;
+				if (!s.toolCalls?.length) reply = { stepIndex: s.stepIndex, text: s.text };
+			}
+			const last = s.toolCalls?.[s.toolCalls.length - 1];
+			if (last?.name) lastTool = last.name;
+		} else if (s.kind === "tool") {
+			lastTool = lastTool ?? "tool";
+		}
+	}
+
+	return {
+		conversationId,
+		runState,
+		running,
+		reply,
+		progress: { latestText, lastTool, steps: after.length },
+		totalSteps: steps.length,
+		lastStepIndex: steps.length > 0 ? steps[steps.length - 1].stepIndex : -1,
+	};
+}
+
+function abortableSleep(ms: number, signal?: AbortSignal, abortMessage = "已取消等待 Antigravity 桌面端回复。"): Promise<void> {
+	return new Promise((resolve, reject) => {
+		if (signal?.aborted) {
+			reject(new Error(abortMessage));
+			return;
+		}
+		const timer = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		const onAbort = () => {
+			clearTimeout(timer);
+			reject(new Error(abortMessage));
+		};
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+}
+
+export async function waitForConversationReply(options: {
+	conversationId: string;
+	baselineStep: number;
+	timeoutSeconds?: number;
+	signal?: AbortSignal;
+	onProgress?: (msg: string) => void;
+	dirs?: Partial<BridgeDirsConfig>;
+}): Promise<{ conversationId: string; stepIndex: number; text: string; totalSteps: number }> {
+	const timeoutSeconds = Math.max(10, Math.min(options.timeoutSeconds ?? 600, 7200));
+	const deadline = Date.now() + timeoutSeconds * 1000;
+	const { conversationId, baselineStep } = options;
+	const abortMessage = `已取消等待；会话 ${conversationId} 可能仍在桌面端运行，可用 agy_sessions(action="stop", conversationId="${conversationId}") 停止。`;
+	let candidateStep: number | undefined;
+	let candidateSince = 0;
+	let lastReported = "";
+
+	while (Date.now() < deadline) {
+		if (options.signal?.aborted) throw new Error(abortMessage);
+
+		let p: ConversationProgress;
+		try {
+			p = await pollConversationProgress(conversationId, baselineStep, options);
+		} catch (err) {
+			const msg = `查询会话 ${conversationId.slice(0, 8)} 状态出错（将重试）：${err instanceof Error ? err.message : String(err)}`;
+			if (msg !== lastReported) {
+				lastReported = msg;
+				options.onProgress?.(msg);
+			}
+			await abortableSleep(1500, options.signal, abortMessage);
+			continue;
+		}
+
+		if (p.reply && !p.running) {
+			if (candidateStep === p.reply.stepIndex) {
+				if (Date.now() - candidateSince >= 1200) {
+					return {
+						conversationId,
+						stepIndex: p.reply.stepIndex,
+						text: p.reply.text,
+						totalSteps: p.totalSteps,
+					};
+				}
+			} else {
+				candidateStep = p.reply.stepIndex;
+				candidateSince = Date.now();
+			}
+		} else {
+			candidateStep = undefined;
+		}
+
+		const statusText = p.running ? "执行中" : p.reply ? "收尾中" : "等待开始";
+		const msg = `对话 ${conversationId.slice(0, 8)} ${statusText}：已 ${p.progress.steps} 步${
+			p.progress.lastTool ? `，最近工具 ${p.progress.lastTool}` : ""
+		}${p.progress.latestText ? `\n${p.progress.latestText.slice(-600)}` : ""}`;
+		if (msg !== lastReported) {
+			lastReported = msg;
+			options.onProgress?.(msg);
+		}
+		await abortableSleep(1000, options.signal, abortMessage);
+	}
+
+	throw new Error(
+		`等待超时（${timeoutSeconds}s），会话 ${conversationId} 可能仍在执行；可用 agy_sessions(action="info", conversationId="${conversationId}") 或 agy_history 查看后续，或用 agy_sessions(action="stop", conversationId="${conversationId}") 停止。`,
+	);
+}
+
+// ---------------------------------------------------------------------------
+// 产出文件（RPC：ReadDir + ReadFile）
 // ---------------------------------------------------------------------------
 
 const ARTIFACT_EXCLUDE_DIRS = new Set([".system_generated", "browser_sandbox", "node_modules", ".git"]);
@@ -375,12 +618,19 @@ const IMAGE_MIME: Record<string, string> = {
 
 export interface ArtifactFile {
 	relPath: string;
-	sizeBytes: number;
-	modifiedAt: string;
+	sizeBytes?: number;
+	modifiedAt?: string;
 }
 
-function conversationDir(conversationId: string, dirsOverride?: Partial<BridgeDirsConfig>): string {
-	return path.join(getDesktopBrainDir(dirsOverride), conversationId);
+interface ReadDirEntry {
+	uri?: string;
+	fileType?: string;
+	sizeBytes?: number;
+}
+
+async function rpcReadDir(uri: string, dirs?: Partial<BridgeDirsConfig>): Promise<ReadDirEntry[]> {
+	const res = await callLanguageServerRpc<{ entries?: ReadDirEntry[] }>("ReadDir", { uri }, { dirs });
+	return res.entries ?? [];
 }
 
 export async function listArtifacts(options: {
@@ -388,40 +638,42 @@ export async function listArtifacts(options: {
 	limit?: number;
 	dirs?: Partial<BridgeDirsConfig>;
 }): Promise<{ conversationId: string; files: ArtifactFile[]; truncated: boolean }> {
-	const conversationId = await resolveConversation(options.conversationId, options.dirs);
-	const base = conversationDir(conversationId, options.dirs);
+	const conversationId = await resolveConversation(options.conversationId, options);
+	const baseDir = path.join(getDesktopBrainDir(options.dirs), conversationId);
 	const limit = Math.max(1, Math.min(options.limit ?? 100, 500));
 	const files: ArtifactFile[] = [];
 
-	const walk = (dir: string, depth: number) => {
+	const walk = async (dir: string, depth: number): Promise<void> => {
 		if (depth > 4) return;
-		let entries: fs.Dirent[];
+		let entries: ReadDirEntry[];
 		try {
-			entries = fs.readdirSync(dir, { withFileTypes: true });
+			entries = await rpcReadDir(pathToFileURL(dir).href, options.dirs);
 		} catch {
 			return;
 		}
 		for (const e of entries) {
-			const full = path.join(dir, e.name);
-			if (e.isDirectory()) {
-				if (!ARTIFACT_EXCLUDE_DIRS.has(e.name)) walk(full, depth + 1);
-			} else if (e.isFile() && !e.name.startsWith(".")) {
-				try {
-					const st = fs.statSync(full);
-					files.push({
-						relPath: path.relative(base, full),
-						sizeBytes: st.size,
-						modifiedAt: new Date(st.mtimeMs).toISOString(),
-					});
-				} catch {
-					// ignore
-				}
+			if (!e.uri) continue;
+			let full: string;
+			try {
+				full = fileURLToPath(e.uri);
+			} catch {
+				continue;
+			}
+			const name = path.basename(full);
+			if (e.fileType === "FILE_TYPE_DIRECTORY") {
+				if (!ARTIFACT_EXCLUDE_DIRS.has(name) && !name.startsWith(".")) await walk(full, depth + 1);
+			} else if (!name.startsWith(".")) {
+				files.push({
+					relPath: path.relative(baseDir, full),
+					sizeBytes: typeof e.sizeBytes === "number" ? e.sizeBytes : undefined,
+				});
+				if (files.length > limit) return;
 			}
 		}
 	};
-	walk(base, 0);
+	await walk(baseDir, 0);
 
-	files.sort((a, b) => Date.parse(b.modifiedAt) - Date.parse(a.modifiedAt));
+	files.sort((a, b) => a.relPath.localeCompare(b.relPath));
 	return { conversationId, files: files.slice(0, limit), truncated: files.length > limit };
 }
 
@@ -436,26 +688,26 @@ export async function readArtifact(options: {
 	| { conversationId: string; relPath: string; kind: "image"; data: string; mimeType: string }
 	| { conversationId: string; relPath: string; kind: "binary"; sizeBytes: number }
 > {
-	const conversationId = await resolveConversation(options.conversationId, options.dirs);
-	const base = conversationDir(conversationId, options.dirs);
-	const full = path.resolve(base, options.relPath);
-	if (!full.startsWith(base + path.sep)) throw new Error("非法路径：只能读取该会话目录下的文件。");
-	if (!fs.existsSync(full) || !fs.statSync(full).isFile()) throw new Error(`文件不存在：${options.relPath}`);
-
-	const ext = path.extname(full).toLowerCase();
-	if (IMAGE_MIME[ext]) {
-		return {
-			conversationId,
-			relPath: options.relPath,
-			kind: "image",
-			data: fs.readFileSync(full).toString("base64"),
-			mimeType: IMAGE_MIME[ext],
-		};
+	const conversationId = await resolveConversation(options.conversationId, options);
+	const baseDir = path.join(getDesktopBrainDir(options.dirs), conversationId);
+	const full = path.resolve(baseDir, options.relPath);
+	if (full !== baseDir && !full.startsWith(baseDir + path.sep)) {
+		throw new Error("非法路径：只能读取该会话目录下的文件。");
 	}
 
-	const buf = fs.readFileSync(full);
+	const res = await callLanguageServerRpc<{
+		content?: string;
+		truncated?: boolean;
+		metadata?: { type?: string; sizeBytes?: number };
+	}>("ReadFile", { uri: pathToFileURL(full).href }, { dirs: options.dirs });
+
+	const buf = Buffer.from(res.content ?? "", "base64");
+	const ext = path.extname(full).toLowerCase();
+	if (IMAGE_MIME[ext]) {
+		return { conversationId, relPath: options.relPath, kind: "image", data: buf.toString("base64"), mimeType: IMAGE_MIME[ext] };
+	}
 	if (buf.subarray(0, 8000).includes(0)) {
-		return { conversationId, relPath: options.relPath, kind: "binary", sizeBytes: buf.length };
+		return { conversationId, relPath: options.relPath, kind: "binary", sizeBytes: res.metadata?.sizeBytes ?? buf.length };
 	}
 	const text = buf.toString("utf8");
 	const offset = Math.max(0, options.offset ?? 0);
