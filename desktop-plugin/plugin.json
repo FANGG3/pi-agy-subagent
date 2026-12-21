@@ -1,0 +1,4 @@
+{
+  "name": "pi-bridge",
+  "description": "Lets Pi drive Antigravity Desktop in the background: start a new conversation or send messages to any existing conversation, without depending on the foreground chat. Provides the skill that starts the Pi bridge background process."
+}

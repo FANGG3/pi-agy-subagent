@@ -1,0 +1,4 @@
+node_modules/
+desktop-plugin/node_modules/
+.DS_Store
+*.log

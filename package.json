@@ -1,0 +1,46 @@
+{
+  "name": "pi-agy-subagent",
+  "version": "0.2.0",
+  "description": "Use Google Antigravity Desktop as a background subagent from Pi with zero CLI or SQLite copying, plus a read-only Desktop MCP App dashboard.",
+  "author": "FANGG3",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/FANGG3/pi-agy-subagent.git"
+  },
+  "homepage": "https://github.com/FANGG3/pi-agy-subagent#readme",
+  "bugs": {
+    "url": "https://github.com/FANGG3/pi-agy-subagent/issues"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "antigravity",
+    "desktop-bridge",
+    "mcp-app"
+  ],
+  "files": [
+    "README.md",
+    "LICENSE",
+    "install.sh",
+    "src",
+    "bin",
+    "desktop-plugin"
+  ],
+  "scripts": {
+    "test": "node --experimental-strip-types --test test/*.test.ts"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  }
+}

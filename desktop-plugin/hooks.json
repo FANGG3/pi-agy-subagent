@@ -1,0 +1,11 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "bash ./core/bin/start-daemon.sh --if-needed",
+        "timeout": 10
+      }
+    ]
+  }
+}
